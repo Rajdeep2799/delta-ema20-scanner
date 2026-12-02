@@ -1,380 +1,286 @@
-
 import os
 import json
 import time
 import requests
 import pandas as pd
 from datetime import datetime, timezone
-from concurrent.futures import ThreadPoolExecutor, as_completed
 
-BASE_URL = "https://api.india.delta.exchange"
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-
-TIMEFRAMES = {
-    "1h": 3600,
-    "4h": 14400,
-    "1d": 86400
-}
-
+BASE = "https://api.india.delta.exchange"
+EMA_INTERVAL = 900
+SUDDEN_INTERVAL = 300
+PRICE_CHANGE_LIMIT = 3.0
+VOLUME_MULTIPLIER = 3.0
+OI_CHANGE_LIMIT = 0.3
+BOOK_RATIO = 1.20
 STATE_FILE = "scanner_state.json"
-MAX_CANDLES = 150
-WORKERS = 6
 
 session = requests.Session()
-session.headers.update({"Accept": "application/json"})
+session.headers.update({"User-Agent": "Delta-Combined-Scanner/1.0"})
+
+
+def api_get(path, params=None):
+    url = BASE + path
+    for attempt in range(3):
+        try:
+            response = session.get(url, params=params, timeout=20)
+            response.raise_for_status()
+            data = response.json()
+            if isinstance(data, dict) and data.get("success") is False:
+                raise RuntimeError(str(data))
+            return data
+        except Exception as exc:
+            if attempt == 2:
+                print(f"API error {url}: {exc}")
+                return None
+            time.sleep(2)
 
 
 def load_state():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
+    token = os.getenv("GITHUB_TOKEN")
+    repo = os.getenv("GITHUB_REPOSITORY")
+    if token and repo:
+        url = f"https://api.github.com/repos/{repo}/contents/{STATE_FILE}"
+        r = requests.get(url, headers={"Authorization": f"Bearer {token}",
+                                       "Accept": "application/vnd.github+json"}, timeout=20)
+        if r.status_code == 200:
+            import base64
+            obj = r.json()
+            raw = base64.b64decode(obj["content"]).decode("utf-8")
+            state = json.loads(raw)
+            state["_sha"] = obj.get("sha")
+            return state
+    return {"ema_seen": [], "sudden_seen": [], "baseline_done": False,
+            "last_ema_scan": 0, "_sha": None}
 
 
 def save_state(state):
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f, indent=2)
+    token = os.getenv("GITHUB_TOKEN")
+    repo = os.getenv("GITHUB_REPOSITORY")
+    if not token or not repo:
+        print("GITHUB_TOKEN/GITHUB_REPOSITORY missing; state not persisted.")
+        return
+    import base64
+    clean = {k: v for k, v in state.items() if not k.startswith("_")}
+    content = base64.b64encode(json.dumps(clean, indent=2).encode()).decode()
+    url = f"https://api.github.com/repos/{repo}/contents/{STATE_FILE}"
+    headers = {"Authorization": f"Bearer {token}",
+               "Accept": "application/vnd.github+json"}
+    payload = {"message": "Update scanner state", "content": content}
+    if state.get("_sha"):
+        payload["sha"] = state["_sha"]
+    r = requests.put(url, headers=headers, json=payload, timeout=20)
+    if r.status_code in (200, 201):
+        state["_sha"] = r.json().get("content", {}).get("sha")
+        print("State saved to GitHub.")
+    else:
+        print("State save failed:", r.status_code, r.text[:300])
 
 
-def telegram(message):
-    if not BOT_TOKEN or not CHAT_ID:
-        raise RuntimeError("Telegram secrets are missing")
-
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-
-    response = requests.post(
-        url,
-        data={"chat_id": CHAT_ID, "text": message},
-        timeout=20
-    )
-    response.raise_for_status()
-
-    result = response.json()
-    if not result.get("ok"):
-        raise RuntimeError("Telegram message failed")
+def send_telegram(message):
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    if not token or not chat_id:
+        print("Telegram secrets missing; alert skipped.")
+        return
+    try:
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        r = requests.post(url, data={"chat_id": chat_id, "text": message},
+                          timeout=20)
+        print("Telegram:", r.status_code, r.text[:200])
+    except Exception as exc:
+        print("Telegram error:", exc)
 
 
 def get_products():
-    print("Getting Delta products...")
-
-    products = []
-    after = None
-    seen_cursors = set()
-
+    products, after = [], None
     while True:
-        params = {
-            "contract_types": "spot,perpetual_futures",
-            "states": "live",
-            "page_size": 100
-        }
-
+        params = {" page_size": 100}
+        params = {"page_size": 100}
         if after:
             params["after"] = after
-
-        response = session.get(
-            f"{BASE_URL}/v2/products",
-            params=params,
-            timeout=25
-        )
-        response.raise_for_status()
-
-        data = response.json()
-
-        if not data.get("success"):
-            raise RuntimeError(f"Products API error: {data}")
-
-        page = data.get("result", [])
-        products.extend(page)
-
-        meta = data.get("meta") or {}
-        next_cursor = meta.get("after")
-
-        if not next_cursor or next_cursor in seen_cursors:
+        data = api_get("/v2/products", params)
+        if not data or not isinstance(data, dict):
             break
-
-        seen_cursors.add(next_cursor)
-        after = next_cursor
-
-    allowed = {"spot", "perpetual_futures"}
-    live_products = []
-
+        batch = data.get("result") or []
+        products.extend(batch)
+        after = (data.get("meta") or {}).get("after")
+        if not after or not batch:
+            break
+    selected = []
     for p in products:
-        contract = p.get("contract_type") or p.get("product_type")
-        state = p.get("state", "live")
-
-        if contract in allowed and state == "live":
-            if p.get("symbol"):
-                live_products.append(p)
-
-    # Remove duplicate symbols
-    unique = {}
-    for p in live_products:
-        unique[p["symbol"]] = p
-
-    result = list(unique.values())
-
-    print("Total products received:", len(products))
-    print("Spot + Perpetual products:", len(result))
-
-    if not result:
-        sample = products[0] if products else {}
-        raise RuntimeError(
-            "No eligible products found. "
-            f"First product data: {sample}"
-        )
-
-    return result
+        if p.get("state") != "live":
+            continue
+        typ = p.get("product_type") or p.get("contract_type")
+        if typ in ("spot", "perpetual_futures"):
+            selected.append(p)
+    print("Live spot/perpetual products:", len(selected))
+    return selected
 
 
-def get_candles(symbol, resolution, seconds):
+def candles(symbol, resolution, count=60):
+    data = api_get("/v2/history/candles",
+                   {"symbol": symbol, "resolution": resolution, "start": int(time.time()) - 60*60*24*40,
+                    "end": int(time.time())})
+    if not data or not isinstance(data, dict):
+        return pd.DataFrame()
+    rows = data.get("result") or []
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows)
+    needed = ["time", "open", "high", "low", "close", "volume"]
+    if any(c not in df.columns for c in needed):
+        return pd.DataFrame()
+    for c in needed:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df = df.dropna(subset=["time", "open", "high", "low", "close"])
+    df = df.sort_values("time").drop_duplicates("time")
+    seconds = {"5m": 300, "1h": 3600, "4h": 14400, "1d": 86400}.get(resolution, 300)
     now = int(time.time())
-
-    start = now - (MAX_CANDLES + 5) * seconds
-
-    response = session.get(
-        f"{BASE_URL}/v2/history/candles",
-        params={
-            "resolution": resolution,
-            "symbol": symbol,
-            "start": start,
-            "end": now
-        },
-        timeout=25
-    )
-    response.raise_for_status()
-
-    data = response.json()
-
-    if not data.get("success"):
-        raise RuntimeError(f"Candle API error for {symbol}: {data}")
-
-    candles = data.get("result", [])
-
-    if not candles:
-        return None
-
-    df = pd.DataFrame(candles)
-
-    required = ["time", "open", "high", "low", "close"]
-    if not all(col in df.columns for col in required):
-        return None
-
-    df = df[required].copy()
-
-    for col in ["time", "open", "high", "low", "close"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
-
-    df = df.dropna()
-    df = df.sort_values("time")
-    df = df.drop_duplicates(subset=["time"])
-
-    # Ignore candles that have not fully closed
     df = df[df["time"] + seconds <= now]
+    return df.tail(count).reset_index(drop=True)
 
-    if len(df) < 25:
+
+def check_ema(product, state):
+    symbol = product.get("symbol")
+    if not symbol:
+        return
+    for tf in ("1h", "4h", "1d"):
+        df = candles(symbol, tf, 60)
+        if len(df) < 25:
+            continue
+        # Keep this calculation identical to the Google Colab scanner.
+        df["ema20"] = df["close"].ewm(span=20, adjust=False).mean()
+        a, b = df.iloc[-2], df.iloc[-1]
+        direction = None
+        if a["low"] <= a["ema20"] and a["close"] > a["ema20"] and \
+           b["low"] <= b["ema20"] and b["close"] > b["ema20"]:
+            direction = "BUY"
+        elif a["high"] >= a["ema20"] and a["close"] < a["ema20"] and \
+             b["high"] >= b["ema20"] and b["close"] < b["ema20"]:
+            direction = "SELL"
+        if direction:
+            key = f"{symbol}_{tf}_{int(b['time'])}_{direction}"
+            if key not in state["ema_seen"]:
+                msg = (f"EMA20 {direction}\n{symbol} | {tf}\n"
+                       f"Close: {b['close']}\nEMA20: {b['ema20']}")
+                if state["baseline_done"]:
+                    send_telegram(msg)
+                state["ema_seen"].append(key)
+
+
+def synthetic_values(symbol, count=3):
+    df = candles(symbol, "5m", count)
+    if len(df) < 2:
+        return []
+    return df["close"].tolist()
+
+
+def orderbook_ratio(symbol):
+    data = api_get(f"/v2/l2orderbook/{symbol}", {"depth": 5})
+    if not data or not isinstance(data, dict):
+        return None
+    book = data.get("result") or data
+    bids, asks = book.get("buy") or [], book.get("sell") or []
+    try:
+        bid_size = sum(float(x.get("size", 0)) for x in bids)
+        ask_size = sum(float(x.get("size", 0)) for x in asks)
+        if ask_size <= 0:
+            return None
+        return bid_size / ask_size
+    except Exception:
         return None
 
-    df["ema20"] = df["close"].ewm(
-        span=20,
-        adjust=False
-    ).mean()
 
-    return df.reset_index(drop=True)
+def check_sudden(product, state):
+    symbol = product.get("symbol")
+    if not symbol:
+        return
+    df = candles(symbol, "5m", 30)
+    if len(df) < 22:
+        return
+    last = df.iloc[-1]
+    if not last["open"]:
+        return
+    avg_volume = df["volume"].iloc[-21:-1].mean()
+    if not avg_volume or pd.isna(avg_volume):
+        return
+    change = (last["close"] - last["open"]) / last["open"] * 100
+    volume_ratio = last["volume"] / avg_volume if avg_volume > 0 else 0
+    if abs(change) < PRICE_CHANGE_LIMIT or volume_ratio < VOLUME_MULTIPLIER:
+        return
+    direction = "UP" if change > 0 else "DOWN"
+    key = f"{symbol}_{int(last['time'])}_{direction}"
+    if key in state["sudden_seen"]:
+        return
 
+    typ = product.get("product_type") or product.get("contract_type")
+    oi_text, funding_text = "N/A", "N/A"
+    signal = "WAIT"
+    ratio = orderbook_ratio(symbol)
+    book_text = "Unavailable" if ratio is None else f"{ratio:.2f}"
+    if ratio is not None:
+        if direction == "UP" and ratio >= BOOK_RATIO:
+            signal = "BUY"
+        elif direction == "DOWN" and ratio <= 1 / BOOK_RATIO:
+            signal = "SELL"
 
-def check_signal(df):
-    if df is None or len(df) < 2:
-        return None
-
-    first = df.iloc[-2]
-    second = df.iloc[-1]
-
-    # BUY: wick touches EMA, full body remains above EMA
-    buy_first = (
-        first["low"] <= first["ema20"]
-        and first["open"] > first["ema20"]
-        and first["close"] > first["ema20"]
-    )
-
-    buy_second = (
-        second["low"] <= second["ema20"]
-        and second["open"] > second["ema20"]
-        and second["close"] > second["ema20"]
-    )
-
-    if buy_first and buy_second:
-        return "BUY"
-
-    # SELL: wick touches EMA, full body remains below EMA
-    sell_first = (
-        first["high"] >= first["ema20"]
-        and first["open"] < first["ema20"]
-        and first["close"] < first["ema20"]
-    )
-
-    sell_second = (
-        second["high"] >= second["ema20"]
-        and second["open"] < second["ema20"]
-        and second["close"] < second["ema20"]
-    )
-
-    if sell_first and sell_second:
-        return "SELL"
-
-    return None
-
-
-def timeframe_due(tf, now):
-    # Delta candle boundaries are checked in UTC
-    if tf == "1h":
-        return now.minute <= 10
-
-    if tf == "4h":
-        return now.hour % 4 == 0 and now.minute <= 10
-
-    if tf == "1d":
-        return now.hour == 0 and now.minute <= 10
-
-    return False
-
-
-def scan_one(product, tf, seconds):
-    symbol = product["symbol"]
-
-    df = get_candles(symbol, tf, seconds)
-
-    if df is None:
-        return None
-
-    signal = check_signal(df)
-
-    return {
-        "symbol": symbol,
-        "timeframe": tf,
-        "signal": signal,
-        "candle_time": int(df.iloc[-1]["time"])
-    }
+    if typ == "perpetual_futures":
+        oi = synthetic_values("OI:" + symbol, 3)
+        funding = synthetic_values("FUNDING:" + symbol, 2)
+        if len(oi) >= 2 and oi[-2] != 0:
+            oi_change = (oi[-1] - oi[-2]) / abs(oi[-2]) * 100
+            oi_text = f"{oi_change:.2f}%"
+            if oi_change < -2:
+                oi_text += " (possible liquidation pressure; not confirmed)"
+            if oi_change < OI_CHANGE_LIMIT:
+                signal = "WAIT"
+        else:
+            signal = "WAIT"
+        if funding:
+            funding_text = str(funding[-1])
+    msg = (f"Sudden {direction} move\n{symbol} ({typ})\n"
+           f"5m change: {change:.2f}% | Volume: {volume_ratio:.2f}x\n"
+           f"Orderbook bid/ask: {book_text}\nOI change: {oi_text}\n"
+           f"Funding: {funding_text}\nSignal: {signal}\n"
+           "Alert only — no automatic trading.")
+    if state["baseline_done"]:
+        send_telegram(msg)
+    state["sudden_seen"].append(key)
 
 
 def main():
-    print("Starting Delta EMA20 Scanner...")
-
     state = load_state()
     products = get_products()
-
-    now = datetime.now(timezone.utc)
-
-    jobs = []
-
-    for tf, seconds in TIMEFRAMES.items():
-        if timeframe_due(tf, now):
-            jobs.append((tf, seconds))
-
-    if not jobs:
-        print("No timeframe candle close window right now.")
+    if not products:
+        print("No products returned. Check API response.")
         return
 
-    tasks = []
+    now = int(time.time())
+    baseline = not state.get("baseline_done", False)
+    run_ema = baseline or now - int(state.get("last_ema_scan", 0)) >= EMA_INTERVAL
 
-    for product in products:
-        for tf, seconds in jobs:
-            tasks.append((product, tf, seconds))
-
-    print("Products:", len(products))
-    print("Timeframes due:", [x[0] for x in jobs])
-    print("Total candle checks:", len(tasks))
-
-    if not state.get("initialized"):
-        print("First run: saving baseline. No old alerts.")
-
-        with ThreadPoolExecutor(max_workers=WORKERS) as executor:
-            futures = {
-                executor.submit(
-                    scan_one, product, tf, seconds
-                ): (product, tf)
-                for product, tf, seconds in tasks
-            }
-
-            for future in as_completed(futures):
-                product, tf = futures[future]
-                key = f"{product['symbol']}:{tf}"
-
-                try:
-                    result = future.result()
-                    if result:
-                        state[key] = result["candle_time"]
-                except Exception as e:
-                    print("Baseline error:", key, str(e))
-
-        state["initialized"] = True
-        save_state(state)
-
-        print("First run complete. Baseline saved; no old alerts sent.")
-        return
-
-    alerts = []
-
-    with ThreadPoolExecutor(max_workers=WORKERS) as executor:
-        futures = {
-            executor.submit(
-                scan_one, product, tf, seconds
-            ): (product, tf)
-            for product, tf, seconds in tasks
-        }
-
-        for future in as_completed(futures):
-            product, tf = futures[future]
-            key = f"{product['symbol']}:{tf}"
-
-            try:
-                result = future.result()
-
-                if not result:
-                    continue
-
-                candle_time = result["candle_time"]
-                previous_time = state.get(key)
-
-                if previous_time is None:
-                    state[key] = candle_time
-                    continue
-
-                if candle_time > previous_time:
-                    state[key] = candle_time
-
-                    if result["signal"]:
-                        alerts.append(result)
-
-            except Exception as e:
-                print("Scan error:", key, str(e))
-
-    for alert in alerts:
-        message = (
-            f"Delta EMA20 {alert['signal']} SIGNAL\n\n"
-            f"Coin: {alert['symbol']}\n"
-            f"Timeframe: {alert['timeframe']}\n"
-            f"Rule: 2 consecutive closed candles touching EMA20\n"
-            f"EMA20 full-body confirmation\n"
-            f"Time: {datetime.fromtimestamp(alert['candle_time'], timezone.utc)} UTC\n\n"
-            f"Alert only. No automatic trading."
-        )
-
+    for i, product in enumerate(products, 1):
         try:
-            telegram(message)
-            print("Telegram alert sent:", alert["symbol"], alert["timeframe"])
-        except Exception as e:
-            print("Telegram error:", str(e))
+            if run_ema:
+                check_ema(product, state)
+            check_sudden(product, state)
+        except Exception as exc:
+            print("Product scan error", product.get("symbol"), exc)
+        if i % 20 == 0:
+            print(f"Scanned {i}/{len(products)}")
+        time.sleep(0.05)
 
+    if run_ema:
+        state["last_ema_scan"] = now
+    if baseline:
+        state["baseline_done"] = True
+        send_telegram("Delta combined scanner baseline ready. New alerts will be sent from now on.")
+    state["ema_seen"] = state["ema_seen"][-5000:]
+    state["sudden_seen"] = state["sudden_seen"][-5000:]
     save_state(state)
-
-    print("Scanner completed.")
-    print("Alerts sent:", len(alerts))
+    print("Scan completed:", datetime.now(timezone.utc).isoformat())
 
 
 if __name__ == "__main__":
     main()
-            
+    
